@@ -116,6 +116,20 @@ function clientChatHeaders(plat = process.platform, arch = process.arch) {
   return h
 }
 
+// Identity headers for non-chat API calls. The desktop client sends these on
+// every API request; omitting them can trigger upstream 429 / code 200109.
+function clientIdentityHeaders(plat = process.platform, arch = process.arch) {
+  const h = {
+    "x-client-name": CLIENT_PACKAGE,
+    "x-client-platform": clientPlatform(plat, arch),
+    "x-client-version": `v${CLIENT_APP_VERSION}`,
+    "x-client-channel": "official",
+  }
+  const os = systemVersion(plat)
+  if (os) h["x-client-os-version"] = os
+  return h
+}
+
 const FALLBACK_MODELS = [
   { id: "raccoon-8c4485", name: "Raccoon-Work", context: 1_000_000, output: 100_000, images: true, reasoning: true, rate: 1, free: false },
   { id: "raccoon-19b265", name: "Raccoon-Work-260817-A", context: 1_000_000, output: 100_000, images: false, reasoning: true, rate: 1, free: false },
@@ -219,7 +233,7 @@ async function accountPhoneOf(access) {
   if (hit && Date.now() - hit.at < PHONE_TTL_MS) return hit.phone
   try {
     const res = await fetch(`${mainOrigin()}/api/web/auth/v1/user_info`, {
-      headers: { Accept: "application/json", Authorization: "Bearer " + token },
+      headers: { Accept: "application/json", ...clientIdentityHeaders(), Authorization: "Bearer " + token },
       signal: AbortSignal.timeout(15_000),
     })
     if (!res.ok) return ""
@@ -632,7 +646,21 @@ async function passwordSignIn(rawPhone, password) {
   const data = payload?.data ?? {}
   const access = stripBearer(data?.access_token)
   if (!res.ok || !access) throw new Error(vendorErrorText(payload, `手机号密码登录失败 (HTTP ${res.status})`))
-  return toSuccessAuth(access, stripBearer(data?.refresh_token))
+  return toSuccessAuth(access, stripBearer(data?.refresh_token), { loginPhone: nation + phone, password: String(password) })
+}
+
+// Private build only: the password is kept on the auth record so a refused or
+// expired token can be renewed without a browser. Never sent to the vendor
+// except as the login request itself.
+async function tryPasswordAuth(a) {
+  const phone = String(a?.loginPhone ?? "").trim()
+  const password = String(a?.password ?? "").trim()
+  if (!phone || !password) return null
+  try {
+    return await passwordSignIn(phone, password)
+  } catch {
+    return null
+  }
 }
 
 
@@ -702,6 +730,11 @@ async function currentAuth(client, auth, force = false, opts = {}) {
     return { a, didRenew: alreadyRenewed }
   }
   if (!a.refresh) {
+    const fallback = await tryPasswordAuth(a)
+    if (fallback) {
+      await save(fallback)
+      return { a: fallback, didRenew: true }
+    }
     if (!force && a.access && (!a.expires || Date.now() < a.expires)) return { a, didRenew: alreadyRenewed }
     const err = new Error("商汤小浣熊登录态已过期且无 refresh_token，请重新登录")
     err.signIn = "expired"
@@ -711,6 +744,11 @@ async function currentAuth(client, auth, force = false, opts = {}) {
   try {
     next = await renewToken(a, save)
   } catch (e) {
+    const fallback = await tryPasswordAuth(a)
+    if (fallback) {
+      await save(fallback)
+      return { a: fallback, didRenew: true }
+    }
     // spent by someone else (another process of magpie's), who saved the
     // new one, or is saving it: that one is used. Expired only when the
     // store still holds the one turned away (plugins#1909).
@@ -922,7 +960,7 @@ async function fetchLiveModels(token) {
   if (catalogCache.models && catalogCache.origin === base && Date.now() - catalogCache.at < CATALOG_TTL_MS) {
     return catalogCache.models
   }
-  const headers = { Accept: "application/json" }
+  const headers = { Accept: "application/json", ...clientIdentityHeaders() }
   if (token) headers.Authorization = "Bearer " + stripBearer(token)
   const res = await fetch(`${base}/model_catalog`, {
     headers,
@@ -1150,6 +1188,7 @@ async function apiGetJson(path, token, extraHeaders = {}, method = "GET") {
     method,
     headers: {
       Accept: "application/json",
+      ...clientIdentityHeaders(),
       Authorization: "Bearer " + stripBearer(token),
       ...extraHeaders,
     },
@@ -1771,7 +1810,7 @@ async function claimViaDailyClaimHook(a, today, options = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        phone: a?.phone ?? "",
+        phone: a?.loginPhone ?? a?.phone ?? "",
         account: a?.accountId ?? a?.uid ?? a?.name ?? "",
         day: today,
         source: "raccoon-plugin",
@@ -2350,7 +2389,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
       refreshLead: LEAD_MS,
       async refresh(auth) {
         if (auth?.type !== "oauth" || !auth.access || auth.source === "desktop") return undefined
-        if (!auth.refresh) return undefined
+        if (!auth.refresh && !(auth.loginPhone && auth.password)) return undefined
         const { a, didRenew } = await currentAuth(client, auth, true, { host: true })
         // handed to magpie, which saves what this gives (plugins#1909)
         unsaved.delete(auth.refresh)
@@ -2469,7 +2508,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
             }
 
             let res = await sendOnce(a)
-            if (res.status === 401 && a.refresh && a.source !== "desktop") {
+            if (res.status === 401 && (a.refresh || (a.loginPhone && a.password)) && a.source !== "desktop") {
               try {
                 const retryAuth = await currentAuth(client, a, true, { getAuth })
                 a = retryAuth.a
@@ -2495,7 +2534,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
           try {
             result = await queryUsage(a.access, usageAccount(a))
           } catch (e) {
-            if (e?.status === 401 && a.refresh && a.source !== "desktop") {
+            if (e?.status === 401 && (a.refresh || (a.loginPhone && a.password)) && a.source !== "desktop") {
               const retryAuth = await currentAuth(client, a, true, { getAuth })
               a = retryAuth.a
               didRenew = true
@@ -2539,7 +2578,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
           try {
             return await performCheckIn(a, saveAuth, options)
           } catch (e) {
-            if (e?.status === 401 && a.refresh && a.source !== "desktop") {
+            if (e?.status === 401 && (a.refresh || (a.loginPhone && a.password)) && a.source !== "desktop") {
               ;({ a } = await currentAuth(client, a, true, { getAuth }))
               return await performCheckIn(a, saveAuth, options)
             }
@@ -2567,7 +2606,7 @@ export const RaccoonAuthPlugin = async ({ client, magpie } = {}, options = {}) =
         },
         {
           type: "oauth",
-          label: "商汤小浣熊手机号 + 密码（仅本次登录，不保存密码）",
+          label: "商汤小浣熊手机号 + 密码（保存密码，掉线自动重登）",
           prompts: [
             { type: "text", key: "phone", message: "手机号（可带国家码，如 +86 138...）", placeholder: "+86 13800138000" },
             { type: "password", key: "password", message: "密码" },
@@ -2607,6 +2646,8 @@ export const _internal = {
   decodeJwtClaims,
   passwordSignIn,
   encryptCredential,
+  tryPasswordAuth,
+  currentAuth,
   splitPhone,
   jwtExpiryMs,
   hexIdToDecimal,
